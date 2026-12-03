@@ -72,18 +72,27 @@ class GatedDeltaNetLayer(nn.Module):
         n_heads: int = 8,
         d_k: int = 64,
         d_v: int = 64,
+        shift_kv: bool = False,
+        qk_bias: bool = False,
+        norm_qk_input: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
         self.d_k = d_k
         self.d_v = d_v
+        self.shift_kv = shift_kv
+        self.norm_qk_input = norm_qk_input
 
-        self.W_q = nn.Linear(d_model, n_heads * d_k, bias=False)
-        self.W_k = nn.Linear(d_model, n_heads * d_k, bias=False)
+        self.W_q = nn.Linear(d_model, n_heads * d_k, bias=qk_bias)
+        self.W_k = nn.Linear(d_model, n_heads * d_k, bias=qk_bias)
         self.W_v = nn.Linear(d_model, n_heads * d_v, bias=False)
         self.W_beta = nn.Linear(d_model, n_heads, bias=True)
         self.W_o = nn.Linear(n_heads * d_v, d_model, bias=False)
+
+        # Cached unit-normalized q/k during training ONLY (for unsupervised QK spread loss)
+        self.last_q: torch.Tensor | None = None
+        self.last_k: torch.Tensor | None = None
 
     def init_state(
         self,
@@ -99,8 +108,9 @@ class GatedDeltaNetLayer(nn.Module):
 
     def _project_qkvb(self, x: torch.Tensor):
         B, T, _ = x.shape
-        q = F.normalize(self.W_q(x).view(B, T, self.n_heads, self.d_k).transpose(1, 2), dim=-1)
-        k = F.normalize(self.W_k(x).view(B, T, self.n_heads, self.d_k).transpose(1, 2), dim=-1)
+        x_qk = F.normalize(x, dim=-1) if self.norm_qk_input else x
+        q = F.normalize(self.W_q(x_qk).view(B, T, self.n_heads, self.d_k).transpose(1, 2), dim=-1)
+        k = F.normalize(self.W_k(x_qk).view(B, T, self.n_heads, self.d_k).transpose(1, 2), dim=-1)
         v = self.W_v(x).view(B, T, self.n_heads, self.d_v).transpose(1, 2)
         beta = torch.sigmoid(self.W_beta(x)).transpose(1, 2)  # (B, H, T) in (0, 1)
         return q, k, v, beta
@@ -111,11 +121,29 @@ class GatedDeltaNetLayer(nn.Module):
         state: DeltaNetState | None = None,
     ) -> DeltaNetState:
         """Sequentially apply the Delta Rule across every token in `x`."""
-        B, T, _ = x.shape
+        B = x.shape[0]
         if state is None:
             state = self.init_state(B, device=x.device, dtype=x.dtype)
 
-        _, k, v, beta = self._project_qkvb(x)
+        if self.shift_kv:
+            if x.shape[1] < 2:
+                return state
+            x_k = x[:, :-1, :]
+            x_v = x[:, 1:, :]
+        else:
+            x_k = x
+            x_v = x
+
+        _, T, _ = x_k.shape
+        x_k_in = F.normalize(x_k, dim=-1) if self.norm_qk_input else x_k
+        k = self.W_k(x_k_in).view(B, T, self.n_heads, self.d_k).transpose(1, 2)
+        k = F.normalize(k, p=2, dim=-1)
+        v = self.W_v(x_v).view(B, T, self.n_heads, self.d_v).transpose(1, 2)
+        beta = torch.sigmoid(self.W_beta(x_k)).transpose(1, 2)  # (B, H, T) in (0, 1)
+
+        if self.training:
+            self.last_k = k  # (B, H, T, d_k)
+
         acc_dtype = state.W.dtype
         k_f, v_f, b_f = k.to(acc_dtype), v.to(acc_dtype), beta.to(acc_dtype)
         W = state.W
@@ -140,7 +168,13 @@ class GatedDeltaNetLayer(nn.Module):
     ):
         """Query `state.W` with `x`. (DeltaNet has no Lambda, so proxy uncertainty = -||head_out||.)"""
         B, T, _ = x.shape
-        q = F.normalize(self.W_q(x).view(B, T, self.n_heads, self.d_k).transpose(1, 2), dim=-1)
+        x_q_in = F.normalize(x, dim=-1) if self.norm_qk_input else x
+        q = self.W_q(x_q_in).view(B, T, self.n_heads, self.d_k).transpose(1, 2)
+        q = F.normalize(q, p=2, dim=-1)
+
+        if self.training:
+            self.last_q = q  # (B, H, T, d_k)
+
         head_out = (q.to(state.W.dtype) @ state.W).to(x.dtype)  # (B, H, T, d_v)
         merged = head_out.transpose(1, 2).contiguous().view(B, T, self.n_heads * self.d_v)
         y = self.W_o(merged)
