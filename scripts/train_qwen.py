@@ -65,6 +65,7 @@ def make_qa_tensors(tokenizer, question: str, answer: str, device: str):
 
 
 def load_qwen_with_infomem(model_name: str, device: str, use_lora: bool = True):
+    mp_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
     print(f"Loading {model_name} in bfloat16...")
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     if tokenizer.pad_token is None:
@@ -72,7 +73,7 @@ def load_qwen_with_infomem(model_name: str, device: str, use_lora: bool = True):
 
     lm = AutoModelForCausalLM.from_pretrained(
         model_name,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=amp_dtype,
         device_map=device,
     )
     # Freeze all 3B base weights
@@ -105,7 +106,7 @@ def load_qwen_with_infomem(model_name: str, device: str, use_lora: bool = True):
         g.data.fill_(0.1)
 
     # Keep InfoMem projections in bfloat16 (accumulators inside state.py stay float32!)
-    wrapper.mem_layers.to(torch.bfloat16)
+    wrapper.mem_layers.to(amp_dtype)
     return wrapper, tokenizer
 
 
@@ -124,7 +125,7 @@ def run_live_agent_demos(wrapper: QwenInfoMemWrapper, tokenizer, device: str):
 
     print("\n=== ZERO-SHOT DEMO 1: 4 Parallel Subagents -> O(1) Merge ===")
     facts = sample_service_facts(4, rng)
-    base_bank = wrapper.init_bank(1, device=device, dtype=torch.bfloat16)
+    base_bank = wrapper.init_bank(1, device=device, dtype=wrapper.mem_layers["18"].W_k.weight.dtype)
     branches = []
     for f in facts:
         doc = build_haystack([f], filler_per_fact=8, rng=rng)
