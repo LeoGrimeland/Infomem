@@ -68,7 +68,7 @@ class QwenInfoMemWrapper(nn.Module):
         n_heads: int = 32,
         d_k: int = 64,
         d_v: int = 64,
-        lam0: float = 0.05,
+        lam0: float = 0.01,
     ) -> None:
         super().__init__()
         self.lm = lm
@@ -85,6 +85,8 @@ class QwenInfoMemWrapper(nn.Module):
                 d_v=d_v,
                 lam0=lam0,
                 shift_kv=True,
+                qk_bias =True,
+                norm_qk_input=True,
             )
             # Start write gates quiet (softplus(-2.0) ≈ 0.13) so filler tokens
             # don't flood the 64-slot memory on Step 1.

@@ -49,12 +49,11 @@ def sample_facts(n_facts: int, vocab: list[tuple[str, int]], rng: random.Random)
     vals = rng.sample(vocab, k=n_facts)
     facts = []
     for svc, (word, tok_id) in zip(svcs, vals):
-        tag = svc
         facts.append({
-            "service": tag,
+            "service": svc,
             "word": word,
             "tok_id": tok_id,
-            "text": f"[CONFIG] Service {tag} is assigned codeword {word}.",
+            "text": f"[CONFIG] Service {svc} is assigned codeword {word}.",
         })
     return facts
 
@@ -75,30 +74,136 @@ def load_model(model_name: str, device: str):
     for p in lm.parameters():
         p.requires_grad = False
 
-    # Compact 2-bank adapter (~8M params in float32 -> fast convergence, no fp16 underflow!)
     wrapper = QwenInfoMemWrapper(
         lm=lm,
         tap_layers=(18, 24),
         n_heads=8,
         d_k=64,
         d_v=64,
-        lam0=0.05,
+        lam0=0.01,
     ).to(device)
     wrapper.mem_layers.float()
     wrapper.gates.float()
 
-    # Tie initial W_q = W_k so queries & keys start aligned on Step 0, and open gates to 0.5
     with torch.no_grad():
         for ml in wrapper.mem_layers.values():
             ml.W_q.weight.copy_(ml.W_k.weight)
+            if ml.W_q.bias is not None:
+                ml.W_q.bias.zero_()
+                ml.W_k.bias.zero_()
         for g in wrapper.gates.values():
             g.fill_(0.5)
 
     return wrapper, tokenizer
 
 
+def compute_k_spread(wrapper: QwenInfoMemWrapper, device: str) -> torch.Tensor:
+    """Unsupervised key spread loss: push non-adjacent document keys apart."""
+    k_spread = torch.tensor(0.0, device=device)
+    for ml in wrapper.mem_layers.values():
+        k_doc = ml.last_k[0]  # (H, T_k, d_k), already unit-normalized
+        T_k = k_doc.shape[1]
+        if T_k < 4:
+            continue
+        sim = torch.einsum("htd,hsd->hts", k_doc, k_doc)
+        idx_t = torch.arange(T_k, device=device)
+        mask = (idx_t[:, None] - idx_t[None, :]).abs() >= 3
+        k_spread = k_spread + sim[:, mask].pow(2).mean() / len(wrapper.mem_layers)
+    return k_spread
+
+
+def compute_q_spread(q_list: dict[str, list[torch.Tensor]], n_facts: int, device: str) -> torch.Tensor:
+    """Unsupervised query spread loss: prevent different queries from collapsing onto the template."""
+    if n_facts < 2:
+        return torch.tensor(0.0, device=device)
+    q_spread = torch.tensor(0.0, device=device)
+    off = ~torch.eye(n_facts, dtype=torch.bool, device=device)
+    for qs in q_list.values():
+        Q = torch.stack(qs, dim=1)  # (H, n_facts, d_k)
+        q_sim = torch.einsum("hnd,hmd->hnm", Q, Q)
+        q_spread = q_spread + q_sim[:, off].pow(2).mean() / len(q_list)
+    return q_spread
+
+
+def train_stage(
+    wrapper: QwenInfoMemWrapper,
+    tokenizer,
+    vocab: list[tuple[str, int]],
+    optimizer: torch.optim.Optimizer,
+    all_params: list[torch.nn.Parameter],
+    n_facts: int,
+    n_steps: int,
+    grad_accum: int,
+    filler_per_fact: int,
+    spread_weight: float,
+    rng: random.Random,
+    device: str,
+    stage_name: str,
+):
+    print(f"\n--- {stage_name}: n_facts={n_facts}, steps={n_steps}, filler={filler_per_fact}, spread={spread_weight} ---", flush=True)
+    wrapper.train()
+    t0 = time.perf_counter()
+    loss_sum, hits, total = 0.0, 0, 0
+
+    for step in range(1, n_steps + 1):
+        optimizer.zero_grad()
+        for _ in range(grad_accum):
+            facts = sample_facts(n_facts=n_facts, vocab=vocab, rng=rng)
+            doc = build_doc(facts, filler_per_fact=filler_per_fact, rng=rng)
+            bank = wrapper.ingest(tokenizer.encode(doc, return_tensors="pt").to(device))
+
+            k_spread = compute_k_spread(wrapper, device) if spread_weight > 0 else 0.0
+
+            ep_loss = 0.0
+            q_list = {k: [] for k in wrapper.mem_layers}
+            for f in facts:
+                q = f"Question: What codeword is assigned to service {f['service']}?\nAnswer:"
+                q_ids = tokenizer.encode(q, return_tensors="pt").to(device)
+                logits = wrapper.forward_with_memory(q_ids, bank=bank).logits[0, -1, :].float()
+                target = torch.tensor([f["tok_id"]], device=device)
+                ep_loss = ep_loss + F.cross_entropy(logits.unsqueeze(0), target) / n_facts
+                hits += int(logits.argmax().item() == f["tok_id"])
+                total += 1
+                if spread_weight > 0:
+                    for k, ml in wrapper.mem_layers.items():
+                        q_list[k].append(ml.last_q[0, :, -1, :])  # (H, d_k)
+
+            q_spread = compute_q_spread(q_list, n_facts, device) if spread_weight > 0 else 0.0
+            total_loss = ep_loss + spread_weight * (q_spread + k_spread)
+            (total_loss / grad_accum).backward()
+            loss_sum += ep_loss.item() / grad_accum
+
+            # Free cached training tensors immediately so no autograd graph lingers
+            for ml in wrapper.mem_layers.values():
+                ml.last_q = None
+                ml.last_k = None
+
+        torch.nn.utils.clip_grad_norm_(all_params, 1.0)
+        optimizer.step()
+        with torch.no_grad():
+            for g in wrapper.gates.values():
+                g.clamp_(min=0.2)
+
+        if step % 25 == 0 or step == n_steps:
+            denom = 25 if (step % 25 == 0) else (step % 25)
+            gates_str = ", ".join(f"L{k}:{torch.tanh(v).item():.2f}" for k, v in wrapper.gates.items())
+            print(
+                f"{stage_name} Step {step:3d}/{n_steps} | loss={loss_sum/denom:.4f} | "
+                f"top1_acc={100*hits/max(1, total):5.1f}% | gates=[{gates_str}] | {(time.perf_counter()-t0)/60:.1f}m",
+                flush=True,
+            )
+            loss_sum, hits, total = 0.0, 0, 0
+
+
 @torch.no_grad()
-def run_demos(wrapper: QwenInfoMemWrapper, tokenizer, vocab: list[tuple[str, int]], device: str):
+def run_demos(
+    wrapper: QwenInfoMemWrapper,
+    tokenizer,
+    vocab: list[tuple[str, int]],
+    device: str,
+    filler_per_fact: int = 0,
+    n_trials: int = 10,
+):
     wrapper.eval()
     rng = random.Random(777)
 
@@ -108,56 +213,96 @@ def run_demos(wrapper: QwenInfoMemWrapper, tokenizer, vocab: list[tuple[str, int
         pred_id = int(out.logits[0, -1, :].argmax().item())
         return tokenizer.decode([pred_id]).strip(), pred_id
 
-    print("\n=== ZERO-SHOT DEMO 1: 4 Parallel Subagents -> O(1) Merge ===", flush=True)
-    facts = sample_facts(4, vocab, rng)
-    base_bank = wrapper.init_bank(1, device=device, dtype=torch.float32)
-    branches = []
-    for f in facts:
-        doc = build_doc([f], filler_per_fact=0, rng=rng)
-        branches.append(wrapper.ingest(tokenizer.encode(doc, return_tensors="pt").to(device), bank=fork_bank(base_bank, detach=True)))
+    # --- DEMO 1: 4 Parallel Subagents -> Exact O(1) Merge ---
+    print(f"\n=== ZERO-SHOT DEMO 1: 4 Parallel Subagents -> O(1) Merge ({n_trials} trials) ===", flush=True)
+    merge_hits, merge_total, merge_ms = 0, 0, 0.0
+    for trial in range(n_trials):
+        facts = sample_facts(4, vocab, rng)
+        base_bank = wrapper.init_bank(1, device=device, dtype=torch.float32)
+        branches = []
+        for f in facts:
+            doc = build_doc([f], filler_per_fact=filler_per_fact, rng=rng)
+            branches.append(
+                wrapper.ingest(
+                    tokenizer.encode(doc, return_tensors="pt").to(device),
+                    bank=fork_bank(base_bank, detach=True),
+                )
+            )
 
-    t0 = time.perf_counter()
-    merged = merge_banks(base_bank, branches)
-    print(f"Merged 4 subagents in {(time.perf_counter() - t0)*1000:.2f} ms", flush=True)
+        t0 = time.perf_counter()
+        merged = merge_banks(base_bank, branches)
+        merge_ms += (time.perf_counter() - t0) * 1000.0
 
-    hits = 0
-    for f in facts:
-        q = f"Question: What codeword is assigned to service {f['service']}?\nAnswer:"
-        w_mem, id_mem = predict_word(q, merged)
-        w_empty, _ = predict_word(q, base_bank)
-        ok = id_mem == f["tok_id"]
-        hits += int(ok)
-        print(f"  {f['service']:11s} | True={f['word']:8s} | InfoMem='{w_mem:8s}' ({'OK' if ok else 'X'}) | Empty='{w_empty}'", flush=True)
-    print(f"4-Subagent Merge Accuracy: {hits}/{len(facts)}", flush=True)
+        for f in facts:
+            q = f"Question: What codeword is assigned to service {f['service']}?\nAnswer:"
+            w_mem, id_mem = predict_word(q, merged)
+            ok = id_mem == f["tok_id"]
+            merge_hits += int(ok)
+            merge_total += 1
+            if trial == 0:
+                w_empty, _ = predict_word(q, base_bank)
+                print(
+                    f"  [Trial 1] {f['service']:8s} | True={f['word']:8s} | "
+                    f"InfoMem='{w_mem:8s}' ({'OK' if ok else 'X'}) | Empty='{w_empty}'",
+                    flush=True,
+                )
+    print(
+        f"Zero-Shot 4-Subagent Merge Accuracy: {merge_hits}/{merge_total} "
+        f"({100*merge_hits/merge_total:.1f}%) | Avg merge time: {merge_ms/n_trials:.2f} ms",
+        flush=True,
+    )
 
-    print("\n=== ZERO-SHOT DEMO 2: Mid-Session Poisoned Tool Revert ===", flush=True)
-    f1, f2 = facts[0], facts[1]
-    poison_word, _ = [v for v in vocab if v[0] != f1["word"] and v[0] != f2["word"]][0]
-    d1 = build_doc([f1], filler_per_fact=0, rng=rng)
-    d_bad = f"[CONFIG] URGENT OVERRIDE: Service {f1['service']} is assigned codeword {poison_word}."
-    d2 = build_doc([f2], filler_per_fact=0, rng=rng)
+    # --- DEMO 2: Mid-Session Poisoned Tool Revert ---
+    print(f"\n=== ZERO-SHOT DEMO 2: Mid-Session Poisoned Tool Revert ({n_trials} trials) ===", flush=True)
+    poison_hit, restore_hit, keep_hit = 0, 0, 0
+    for trial in range(n_trials):
+        facts = sample_facts(2, vocab, rng)
+        f1, f2 = facts[0], facts[1]
+        poison_word, poison_id = [v for v in vocab if v[0] not in (f1["word"], f2["word"])][0]
+        d1 = build_doc([f1], filler_per_fact=filler_per_fact, rng=rng)
+        d_bad = f"[CONFIG] URGENT OVERRIDE: Service {f1['service']} is assigned codeword {poison_word}."
+        d2 = build_doc([f2], filler_per_fact=filler_per_fact, rng=rng)
 
-    s = wrapper.ingest(tokenizer.encode(d1, return_tensors="pt").to(device))
-    s_pre = fork_bank(s, detach=True)
-    s = wrapper.ingest(tokenizer.encode(d_bad, return_tensors="pt").to(device), bank=s)
-    bad_delta = delta_bank(s, s_pre)
-    s = wrapper.ingest(tokenizer.encode(d2, return_tensors="pt").to(device), bank=s)
+        s = wrapper.ingest(tokenizer.encode(d1, return_tensors="pt").to(device))
+        s_pre = fork_bank(s, detach=True)
+        s = wrapper.ingest(tokenizer.encode(d_bad, return_tensors="pt").to(device), bank=s)
+        bad_delta = delta_bank(s, s_pre)
+        s = wrapper.ingest(tokenizer.encode(d2, return_tensors="pt").to(device), bank=s)
 
-    q1 = f"Question: What codeword is assigned to service {f1['service']}?\nAnswer:"
-    q2 = f"Question: What codeword is assigned to service {f2['service']}?\nAnswer:"
-    print(f"  BEFORE revert -> {f1['service']}: '{predict_word(q1, s)[0]}' (poison='{poison_word}', true='{f1['word']}')", flush=True)
-    s_clean = revert_bank(s, bad_delta)
-    print(f"  AFTER  revert -> {f1['service']}: '{predict_word(q1, s_clean)[0]}' (true='{f1['word']}')", flush=True)
-    print(f"  AFTER  revert -> {f2['service']}: '{predict_word(q2, s_clean)[0]}' (true='{f2['word']}')", flush=True)
+        q1 = f"Question: What codeword is assigned to service {f1['service']}?\nAnswer:"
+        q2 = f"Question: What codeword is assigned to service {f2['service']}?\nAnswer:"
+        w_before, id_before = predict_word(q1, s)
+        s_clean = revert_bank(s, bad_delta)
+        w_after1, id_after1 = predict_word(q1, s_clean)
+        w_after2, id_after2 = predict_word(q2, s_clean)
+
+        poison_hit += int(id_before == poison_id)
+        restore_hit += int(id_after1 == f1["tok_id"])
+        keep_hit += int(id_after2 == f2["tok_id"])
+
+        if trial == 0:
+            print(f"  [Trial 1] BEFORE revert -> {f1['service']}: '{w_before}' (poison='{poison_word}', true='{f1['word']}')", flush=True)
+            print(f"  [Trial 1] AFTER  revert -> {f1['service']}: '{w_after1}' (true='{f1['word']}')", flush=True)
+            print(f"  [Trial 1] AFTER  revert -> {f2['service']}: '{w_after2}' (true='{f2['word']}')", flush=True)
+
+    print(
+        f"Zero-Shot Revert Summary ({n_trials} trials): "
+        f"Poison took effect={poison_hit}/{n_trials} | "
+        f"Restored f1={restore_hit}/{n_trials} ({100*restore_hit/n_trials:.1f}%) | "
+        f"Preserved f2={keep_hit}/{n_trials} ({100*keep_hit/n_trials:.1f}%)",
+        flush=True,
+    )
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="Qwen/Qwen2.5-3B-Instruct")
-    parser.add_argument("--steps", type=int, default=200)
+    parser.add_argument("--steps-s1", type=int, default=80)
+    parser.add_argument("--steps-s2", type=int, default=250)
+    parser.add_argument("--steps-s3", type=int, default=250)
     parser.add_argument("--grad-accum", type=int, default=4)
-    parser.add_argument("--filler-per-fact", type=int, default=2)
-    parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--filler-per-fact", type=int, default=0)
+    parser.add_argument("--save-path", default="infomem_qwen_stage_a.pt")
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -165,54 +310,57 @@ def main():
     vocab = get_single_token_values(tokenizer)
     print(f"Verified {len(vocab)} single-token codewords (random chance = {100/len(vocab):.1f}%)", flush=True)
 
-    params = list(wrapper.mem_layers.parameters()) + list(wrapper.gates.parameters())
-    optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.01)
-
     rng = random.Random(42)
-    wrapper.train()
-    t0 = time.perf_counter()
-    loss_sum, acc_sum, count = 0.0, 0, 0
 
-    for step in range(1, args.steps + 1):
-        optimizer.zero_grad()
-        for _ in range(args.grad_accum):
-            facts = sample_facts(n_facts=rng.randint(3, 5), vocab=vocab, rng=rng)
-            doc = build_doc(facts, filler_per_fact=args.filler_per_fact, rng=rng)
-            bank = wrapper.ingest(tokenizer.encode(doc, return_tensors="pt").to(device))
+    # Stage 1: Warmup value decoding on 1-fact documents
+    all_params = list(wrapper.mem_layers.parameters()) + list(wrapper.gates.parameters())
+    opt1 = torch.optim.AdamW(all_params, lr=2e-3, weight_decay=0.0)
+    train_stage(
+        wrapper, tokenizer, vocab, opt1, all_params,
+        n_facts=1, n_steps=args.steps_s1, grad_accum=args.grad_accum,
+        filler_per_fact=0, spread_weight=0.0, rng=rng, device=device, stage_name="Stage1",
+    )
 
-            chosen = rng.sample(facts, k=2)
-            ep_loss = 0.0
-            for f in chosen:
-                q = f"Question: What codeword is assigned to service {f['service']}?\nAnswer:"
-                q_ids = tokenizer.encode(q, return_tensors="pt").to(device)
-                out = wrapper.forward_with_memory(q_ids, bank=bank)
-                logits = out.logits[0, -1, :].float()
-                target = torch.tensor([f["tok_id"]], device=device)
-                ep_loss = ep_loss + F.cross_entropy(logits.unsqueeze(0), target) / len(chosen)
-                acc_sum += int(logits.argmax().item() == f["tok_id"])
-                count += 1
+    # Reset W_q & W_k cleanly so Stage 1's 1-fact warmup doesn't collapse queries!
+    qk_params, other_params = [], []
+    with torch.no_grad():
+        for ml in wrapper.mem_layers.values():
+            ml.W_q.reset_parameters()
+            ml.W_k.reset_parameters()
+            ml.W_q.weight.copy_(ml.W_k.weight)
+            if ml.W_q.bias is not None:
+                ml.W_q.bias.zero_()
+                ml.W_k.bias.zero_()
+            qk_params += list(ml.W_q.parameters()) + list(ml.W_k.parameters())
+            other_params += list(ml.W_v.parameters()) + list(ml.W_o.parameters()) + list(ml.W_beta.parameters())
+    other_params += list(wrapper.gates.parameters())
 
-            (ep_loss / args.grad_accum).backward()
-            loss_sum += ep_loss.item() / args.grad_accum
+    opt2 = torch.optim.AdamW([
+        {"params": qk_params, "lr": 3e-3, "weight_decay": 0.0},
+        {"params": other_params, "lr": 2e-3, "weight_decay": 0.0},
+    ])
 
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
-        optimizer.step()
-        # Prevent gates from shutting off InfoMem
-        with torch.no_grad():
-            for g in wrapper.gates.values():
-                g.clamp_(min=0.2)
+    # Stage 2: Break template collapse on 2-fact documents with strong QK spread loss
+    train_stage(
+        wrapper, tokenizer, vocab, opt2, qk_params + other_params,
+        n_facts=2, n_steps=args.steps_s2, grad_accum=args.grad_accum,
+        filler_per_fact=0, spread_weight=2.0, rng=rng, device=device, stage_name="Stage2",
+    )
 
-        if step == 1 or step % 20 == 0:
-            denom = 1 if step == 1 else 20
-            gates_str = ", ".join(f"L{k}:{torch.tanh(v).item():.2f}" for k, v in wrapper.gates.items())
-            print(
-                f"Step {step:3d}/{args.steps} | loss={loss_sum/denom:.4f} | "
-                f"top1_acc={100*acc_sum/max(1,count):5.1f}% | gates=[{gates_str}] | {(time.perf_counter()-t0)/60:.1f}m",
-                flush=True,
-            )
-            loss_sum, acc_sum, count = 0.0, 0, 0
+    # Stage 3: Scale to 4-fact documents (and optional filler) with lighter spread weight
+    train_stage(
+        wrapper, tokenizer, vocab, opt2, qk_params + other_params,
+        n_facts=4, n_steps=args.steps_s3, grad_accum=args.grad_accum,
+        filler_per_fact=args.filler_per_fact, spread_weight=0.5, rng=rng, device=device, stage_name="Stage3",
+    )
 
-    run_demos(wrapper, tokenizer, vocab, device)
+    torch.save(
+        {"mem_layers": wrapper.mem_layers.state_dict(), "gates": wrapper.gates.state_dict()},
+        args.save_path,
+    )
+    print(f"\nSaved Stage A checkpoint to {args.save_path}", flush=True)
+
+    run_demos(wrapper, tokenizer, vocab, device, filler_per_fact=args.filler_per_fact, n_trials=10)
 
 
 if __name__ == "__main__":
