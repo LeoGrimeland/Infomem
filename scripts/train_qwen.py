@@ -65,7 +65,7 @@ def make_qa_tensors(tokenizer, question: str, answer: str, device: str):
 
 
 def load_qwen_with_infomem(model_name: str, device: str, use_lora: bool = True):
-    mp_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
+    amp_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
     print(f"Loading {model_name} in bfloat16...")
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     if tokenizer.pad_token is None:
