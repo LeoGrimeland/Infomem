@@ -137,7 +137,7 @@ class QwenInfoMemWrapper(nn.Module):
         new_bank: BankState = {}
         for idx in self.tap_layers:
             prev = None if bank is None else bank[idx]
-            h_l = captured[idx]
+            h_l = layers[idx + 1].input_layernorm(captured[idx])
             # Match InfoMem weight dtype (e.g. bfloat16 or float32)
             mem_dtype = self.mem_layers[str(idx)].W_k.weight.dtype
             new_bank[idx] = self.mem_layers[str(idx)].ingest(h_l.to(mem_dtype), state=prev)
@@ -157,7 +157,8 @@ class QwenInfoMemWrapper(nn.Module):
                 is_tuple = isinstance(output, tuple)
                 h = output[0] if is_tuple else output
                 mem_dtype = mem_layer.W_q.weight.dtype
-                mem_out = mem_layer.read(h.to(mem_dtype), bank[layer_idx]).to(h.dtype)
+                h_in = layers[layer_idx + 1].input_layernorm(h)
+                mem_out = mem_layer.read(h_in.to(mem_dtype), bank[layer_idx]).to(h.dtype)
                 h_new = h + torch.tanh(gate).to(h.dtype) * mem_out
                 return (h_new, *output[1:]) if is_tuple else h_new
 

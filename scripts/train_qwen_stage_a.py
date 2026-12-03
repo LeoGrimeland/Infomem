@@ -49,7 +49,7 @@ def sample_facts(n_facts: int, vocab: list[tuple[str, int]], rng: random.Random)
     vals = rng.sample(vocab, k=n_facts)
     facts = []
     for svc, (word, tok_id) in zip(svcs, vals):
-        tag = f"{svc}_{rng.randint(10, 99)}"
+        tag = svc
         facts.append({
             "service": tag,
             "word": word,
