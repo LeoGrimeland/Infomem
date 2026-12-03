@@ -174,4 +174,71 @@ def main():
     parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--filler-per-fact", type=int, default=8)
     parser.add_argument("--lr-mem", type=float, default=1e-3)
-    parser.add_argument("--lr-lora", type=float, default=
+    parser.add_argument("--lr-lora", type=float, default=2e-4)
+    parser.add_argument("--save-path", default="infomem_qwen3b.pt")
+    args = parser.parse_args()
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    wrapper, tokenizer = load_qwen_with_infomem(args.model, device=device)
+
+    mem_params = list(wrapper.mem_layers.parameters()) + list(wrapper.gates.parameters())
+    lora_params = [p for p in wrapper.lm.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW([
+        {"params": mem_params, "lr": args.lr_mem},
+        {"params": lora_params, "lr": args.lr_lora},
+    ], weight_decay=0.01)
+
+    rng = random.Random(42)
+    wrapper.train()
+    t0 = time.perf_counter()
+    running_loss = 0.0
+
+    for step in range(1, args.steps + 1):
+        optimizer.zero_grad()
+        step_loss = 0.0
+
+        for _ in range(args.grad_accum):
+            facts = sample_service_facts(n_facts=rng.randint(3, 6), rng=rng)
+            doc = build_haystack(facts, filler_per_fact=args.filler_per_fact, rng=rng)
+            doc_ids = tokenizer.encode(doc, return_tensors="pt").to(device)
+
+            # Pass 1: Ingest haystack into InfoMem (hidden from prompt in Pass 2!)
+            bank = wrapper.ingest(doc_ids)
+
+            # Pass 2: Ask about 2 random facts from the haystack
+            chosen = rng.sample(facts, k=2)
+            ep_loss = 0.0
+            for f in chosen:
+                if rng.random() < 0.5:
+                    q = f"Question: What port does service `{f['service']}` run on?\nAnswer:"
+                    a = f" {f['port']}"
+                else:
+                    q = f"Question: Which database does service `{f['service']}` connect to?\nAnswer:"
+                    a = f" {f['db']}"
+                qa_ids, labels = make_qa_tensors(tokenizer, q, a, device)
+                out = wrapper.forward_with_memory(qa_ids, bank=bank, labels=labels)
+                ep_loss = ep_loss + out.loss / len(chosen)
+
+            (ep_loss / args.grad_accum).backward()
+            step_loss += ep_loss.item() / args.grad_accum
+
+        torch.nn.utils.clip_grad_norm_(mem_params + lora_params, 1.0)
+        optimizer.step()
+        running_loss += step_loss
+
+        if step % 20 == 0:
+            gates_str = ", ".join(f"L{k}:{torch.tanh(v).item():.2f}" for k, v in wrapper.gates.items())
+            print(f"Step {step:4d}/{args.steps} | loss={running_loss/20:.4f} | gates=[{gates_str}] | {(time.perf_counter()-t0)/60:.1f}m")
+            running_loss = 0.0
+
+    torch.save({
+        "mem_layers": wrapper.mem_layers.state_dict(),
+        "gates": wrapper.gates.state_dict(),
+    }, args.save_path)
+    print(f"Saved InfoMem weights to {args.save_path}")
+
+    run_live_agent_demos(wrapper, tokenizer, device)
+
+
+if __name__ == "__main__":
+    main()
