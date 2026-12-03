@@ -23,6 +23,7 @@ class InfoMemLayer(nn.Module):
         d_k: int = 64,
         d_v: int = 64,
         lam0: float = 0.05,
+        shift_kv: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -30,6 +31,7 @@ class InfoMemLayer(nn.Module):
         self.d_k = d_k
         self.d_v = d_v
         self.lam0 = float(lam0)
+        self.shift_kv = shift_kv
 
         #Learnable translators from word embedding (d_model) -> queries, keys, values
         self.W_q = nn.Linear(d_model, n_heads * d_k, bias=False)
@@ -116,9 +118,25 @@ class InfoMemLayer(nn.Module):
     ) -> InfoMemState:
         """Fast write-only pass: deposit a whole document/chunk without reading answers yet."""
         B = x.shape[0]
+        
         if state is None:
             state = self.init_state(batch_size=B, device=x.device, dtype=x.dtype)
-        _, k, v, beta = self._project_qkvb(x)
+        if self.shift_kv:
+            # Key & write-weight come from token t-1 ("about to see the answer");
+            # Value comes from token t (the actual answer token).
+            if x.shape[1] < 2:
+                return state
+            x_k = x[:, :-1, :]   # all tokens except the last
+            x_v = x[:, 1:, :]    # all tokens except the first
+        else:
+            x_k = x
+            x_v = x
+
+        B, T, _ = x_k.shape
+        k = self.W_k(x_k).view(B, T, self.n_heads, self.d_k).transpose(1, 2)
+        k = F.normalize(k, p=2, dim=-1)
+        v = self.W_v(x_v).view(B, T, self.n_heads, self.d_v).transpose(1, 2)
+        beta = F.softplus(self.W_beta(x_k)).transpose(1, 2)
         return ingest_tokens(k, v, beta, state)
     
     def read(

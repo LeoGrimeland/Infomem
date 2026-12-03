@@ -76,12 +76,20 @@ class QwenInfoMemWrapper(nn.Module):
         d_model = int(lm.config.hidden_size)
 
         # Create one trainable InfoMemLayer + one zero-init gate `alpha` per tapped layer
-        self.mem_layers = nn.ModuleDict({
-            str(idx): InfoMemLayer(
-                d_model=d_model, n_heads=n_heads, d_k=d_k, d_v=d_v, lam0=lam0
+        self.mem_layers = nn.ModuleDict()
+        for idx in self.tap_layers:
+            layer = InfoMemLayer(
+                d_model=d_model,
+                n_heads=n_heads,
+                d_k=d_k,
+                d_v=d_v,
+                lam0=lam0,
+                shift_kv=True,
             )
-            for idx in self.tap_layers
-        })
+            # Start write gates quiet (softplus(-2.0) ≈ 0.13) so filler tokens
+            # don't flood the 64-slot memory on Step 1.
+            nn.init.constant_(layer.W_beta.bias, -2.0)
+            self.mem_layers[str(idx)] = layer
         self.gates = nn.ParameterDict({
             str(idx): nn.Parameter(torch.zeros(1)) for idx in self.tap_layers
         })
