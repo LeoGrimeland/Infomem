@@ -139,6 +139,7 @@ def train_stage(
     rng: random.Random,
     device: str,
     stage_name: str,
+    target_acc: float = 100.0,
 ):
     print(f"\n--- {stage_name}: n_facts={n_facts}, steps={n_steps}, filler={filler_per_fact}, spread={spread_weight} ---", flush=True)
     wrapper.train()
@@ -193,6 +194,12 @@ def train_stage(
                 flush=True,
             )
             loss_sum, hits, total = 0.0, 0, 0
+            acc_pct = 100 * hits / max(1, total)
+            # ... (your existing print line, using acc_pct) ...
+            loss_sum, hits, total = 0.0, 0, 0
+            if acc_pct >= target_acc:
+                print(f"  -> {stage_name} reached {acc_pct:.1f}% >= {target_acc:.0f}%, advancing!", flush=True)
+                break
 
 
 @torch.no_grad()
@@ -297,9 +304,9 @@ def run_demos(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="Qwen/Qwen2.5-3B-Instruct")
-    parser.add_argument("--steps-s1", type=int, default=80)
-    parser.add_argument("--steps-s2", type=int, default=250)
-    parser.add_argument("--steps-s3", type=int, default=250)
+    parser.add_argument("--steps-s1", type=int, default=150)
+    parser.add_argument("--steps-s2", type=int, default=600)
+    parser.add_argument("--steps-s3", type=int, default=400)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--filler-per-fact", type=int, default=0)
     parser.add_argument("--save-path", default="infomem_qwen_stage_a.pt")
@@ -318,7 +325,7 @@ def main():
     train_stage(
         wrapper, tokenizer, vocab, opt1, all_params,
         n_facts=1, n_steps=args.steps_s1, grad_accum=args.grad_accum,
-        filler_per_fact=0, spread_weight=0.0, rng=rng, device=device, stage_name="Stage1",
+        filler_per_fact=0, spread_weight=0.0, rng=rng, device=device, stage_name="Stage1", target_acc=60.0,
     )
 
     # Reset W_q & W_k cleanly so Stage 1's 1-fact warmup doesn't collapse queries!
@@ -344,14 +351,14 @@ def main():
     train_stage(
         wrapper, tokenizer, vocab, opt2, qk_params + other_params,
         n_facts=2, n_steps=args.steps_s2, grad_accum=args.grad_accum,
-        filler_per_fact=0, spread_weight=2.0, rng=rng, device=device, stage_name="Stage2",
+        filler_per_fact=0, spread_weight=2.0, rng=rng, device=device, stage_name="Stage2", target_acc=80.0,
     )
 
     # Stage 3: Scale to 4-fact documents (and optional filler) with lighter spread weight
     train_stage(
         wrapper, tokenizer, vocab, opt2, qk_params + other_params,
         n_facts=4, n_steps=args.steps_s3, grad_accum=args.grad_accum,
-        filler_per_fact=args.filler_per_fact, spread_weight=0.5, rng=rng, device=device, stage_name="Stage3",
+        filler_per_fact=args.filler_per_fact, spread_weight=0.5, rng=rng, device=device, stage_name="Stage3", target_acc=92.0,
     )
 
     torch.save(
