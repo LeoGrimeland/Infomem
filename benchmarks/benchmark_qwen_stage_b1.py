@@ -3,28 +3,30 @@ from pathlib import Path
 import random
 import sys
 import time
+from typing import Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
+from infomem.functional import ingest_tokens, query_state
+from infomem.layer import InfoMemLayer
 from infomem.qwen_adapter import _get_decoder_layers
+from benchmarks.baselines import DeltaNetState, GatedDeltaNetLayer
 from benchmarks.qwen_deltanet import merge_delta_banks_avg
 from benchmarks.benchmark_qwen_head_to_head import (
     BankOps,
     DELTANET_OPS,
     INFOMEM_OPS,
-    build_matched_wrappers,
     load_shared_qwen,
-    predict_word,
 )
 from scripts.train_qwen_stage_a import (
     FILLER_LINES,
     compute_chunk_k_spread,
-    compute_k_spread,
     compute_q_spread,
     get_single_token_values,
 )
@@ -78,6 +80,263 @@ UNSEEN_QA_TEMPLATES = [
 assert len(set(TRAIN_ENTITIES) & set(UNSEEN_ENTITIES)) == 0, "Train/unseen entity overlap!"
 
 
+class CausalKeyRouter(nn.Module):
+    """Chunk-local causal attention (O(T * window)) that routes entity hidden states
+    into the key/query position using value = identity (h_s), preserving Qwen's native
+    template-invariant entity subspace!
+    """
+
+    def __init__(self, d_model: int, d_route: int = 64, window: int = 10) -> None:
+        super().__init__()
+        self.d_route = d_route
+        self.window = window
+        self.W_rq = nn.Linear(d_model, d_route, bias=True)
+        self.W_rk = nn.Linear(d_model, d_route, bias=True)
+        self.rel_bias = nn.Parameter(torch.zeros(window))
+
+    def reset_parameters(self) -> None:
+        self.W_rq.reset_parameters()
+        self.W_rk.reset_parameters()
+        nn.init.zeros_(self.rel_bias)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        B, T, _ = h.shape
+        h_n = F.normalize(h, dim=-1)
+        rq = self.W_rq(h_n)  # (B, T, d_route)
+        rk = self.W_rk(h_n)  # (B, T, d_route)
+        scores = torch.einsum("btd,bsd->bts", rq, rk) / (self.d_route ** 0.5)
+
+        idx = torch.arange(T, device=h.device)
+        diff = idx[:, None] - idx[None, :]  # (T, T)
+        valid = (diff >= 0) & (diff < self.window)
+        scores = scores + self.rel_bias[diff.clamp(0, self.window - 1)].unsqueeze(0)
+        scores = scores.masked_fill(~valid.unsqueeze(0), float("-inf"))
+        attn = torch.softmax(scores, dim=-1)
+        return torch.einsum("bts,bsd->btd", attn, h)
+
+
+class RoutedQwenMemoryWrapper(nn.Module):
+    """Unified matched-state wrapper supporting BOTH InfoMem (8H) and DeltaNet (16H)
+    with an identical CausalKeyRouter and tied W_q = W_k for open-set entity addressing.
+    """
+
+    def __init__(
+        self,
+        lm: nn.Module,
+        arch: str,
+        tap_layers: Sequence[int] = (18, 24),
+        d_k: int = 64,
+        d_v: int = 64,
+        lam0: float = 0.01,
+        window: int = 10,
+    ) -> None:
+        super().__init__()
+        assert arch in ("infomem", "deltanet")
+        self.lm = lm
+        self.arch = arch
+        self.tap_layers = tuple(int(i) for i in tap_layers)
+        self.window = window
+        d_model = int(lm.config.hidden_size)
+
+        self.mem_layers = nn.ModuleDict()
+        self.routers = nn.ModuleDict()
+        for idx in self.tap_layers:
+            if arch == "infomem":
+                layer = InfoMemLayer(
+                    d_model=d_model, n_heads=8, d_k=d_k, d_v=d_v, lam0=lam0,
+                    shift_kv=True, qk_bias=True, norm_qk_input=True,
+                )
+            else:
+                layer = GatedDeltaNetLayer(
+                    d_model=d_model, n_heads=16, d_k=d_k, d_v=d_v,
+                    shift_kv=True, qk_bias=True, norm_qk_input=True,
+                )
+            # Tie W_q = W_k so routed entity vectors stay in one shared coordinate space!
+            layer.W_q = layer.W_k
+            nn.init.constant_(layer.W_beta.bias, -2.0)
+            if layer.W_k.bias is not None:
+                nn.init.zeros_(layer.W_k.bias)
+            self.mem_layers[str(idx)] = layer
+            self.routers[str(idx)] = CausalKeyRouter(d_model=d_model, d_route=64, window=window)
+
+        self.gates = nn.ParameterDict({
+            str(idx): nn.Parameter(torch.full((1,), 0.5)) for idx in self.tap_layers
+        })
+
+    def state_num_floats(self) -> int:
+        if self.arch == "infomem":
+            return sum(ml.n_heads * (ml.d_k * ml.d_k + ml.d_k * ml.d_v) for ml in self.mem_layers.values())
+        return sum(ml.n_heads * ml.d_k * ml.d_v for ml in self.mem_layers.values())
+
+    def init_bank(self, batch_size: int, device=None, dtype=None):
+        return {
+            idx: self.mem_layers[str(idx)].init_state(batch_size, device=device, dtype=dtype)
+            for idx in self.tap_layers
+        }
+
+    def ingest(self, input_ids: torch.Tensor, attention_mask=None, bank=None):
+        layers = _get_decoder_layers(self.lm)
+        captured: dict[int, torch.Tensor] = {}
+        handles = []
+
+        def make_capture_hook(layer_idx: int):
+            def hook(_m, _in, out):
+                captured[layer_idx] = (out[0] if isinstance(out, tuple) else out).detach()
+            return hook
+
+        try:
+            for idx in self.tap_layers:
+                handles.append(layers[idx].register_forward_hook(make_capture_hook(idx)))
+            with torch.no_grad():
+                self.lm(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+        finally:
+            for h in handles:
+                h.remove()
+
+        new_bank = {}
+        for idx in self.tap_layers:
+            key = str(idx)
+            ml = self.mem_layers[key]
+            router = self.routers[key]
+            mem_dtype = ml.W_k.weight.dtype
+            h_l = layers[idx + 1].input_layernorm(captured[idx]).to(mem_dtype)
+
+            B, T_full, _ = h_l.shape
+            prev = ml.init_state(B, device=h_l.device, dtype=mem_dtype) if bank is None else bank[idx]
+            if T_full < 2:
+                new_bank[idx] = prev
+                continue
+
+            # Route keys causally; keep write gate (beta) on raw t-1 and value (v) on raw t!
+            h_routed = router(h_l)
+            x_k_routed = h_routed[:, :-1, :]
+            x_k_raw = h_l[:, :-1, :]
+            x_v_raw = h_l[:, 1:, :]
+            T = x_k_raw.shape[1]
+
+            k = ml.W_k(F.normalize(x_k_routed, dim=-1)).view(B, T, ml.n_heads, ml.d_k).transpose(1, 2)
+            k = F.normalize(k, p=2, dim=-1)
+            v = ml.W_v(x_v_raw).view(B, T, ml.n_heads, ml.d_v).transpose(1, 2)
+
+            if ml.training:
+                ml.last_k = k
+
+            if self.arch == "infomem":
+                beta = F.softplus(ml.W_beta(x_k_raw)).transpose(1, 2)
+                new_bank[idx] = ingest_tokens(k, v, beta, prev)
+            else:
+                beta = torch.sigmoid(ml.W_beta(x_k_raw)).transpose(1, 2)
+                acc_dtype = prev.W.dtype
+                k_f, v_f, b_f = k.to(acc_dtype), v.to(acc_dtype), beta.to(acc_dtype)
+                W = prev.W
+                for t in range(T):
+                    k_t = k_f[:, :, t, :]
+                    v_t = v_f[:, :, t, :]
+                    b_t = b_f[:, :, t].unsqueeze(-1).unsqueeze(-1)
+                    pred_t = (k_t.unsqueeze(-2) @ W).squeeze(-2)
+                    W = W + b_t * (k_t.unsqueeze(-1) @ (v_t - pred_t).unsqueeze(-2))
+                new_bank[idx] = DeltaNetState(W=W)
+
+        return new_bank
+
+    def forward_with_memory(
+        self,
+        input_ids: torch.Tensor,
+        bank,
+        attention_mask=None,
+        labels=None,
+        return_uncertainty: bool = False,
+    ):
+        layers = _get_decoder_layers(self.lm)
+        uncertainties: dict[int, float] = {}
+        handles = []
+
+        def make_read_hook(layer_idx: int):
+            key = str(layer_idx)
+            ml = self.mem_layers[key]
+            router = self.routers[key]
+            gate = self.gates[key]
+
+            def hook(_m, _in, output):
+                is_tuple = isinstance(output, tuple)
+                h = output[0] if is_tuple else output
+                mem_dtype = ml.W_q.weight.dtype
+                h_in = layers[layer_idx + 1].input_layernorm(h).to(mem_dtype)
+                h_routed = router(h_in)
+
+                B, T, _ = h_routed.shape
+                q = ml.W_q(F.normalize(h_routed, dim=-1)).view(B, T, ml.n_heads, ml.d_k).transpose(1, 2)
+                q = F.normalize(q, p=2, dim=-1)
+                if ml.training:
+                    ml.last_q = q
+
+                st = bank[layer_idx]
+                if self.arch == "infomem":
+                    if return_uncertainty:
+                        head_out, u = query_state(q, st, return_uncertainty=True)
+                        uncertainties[layer_idx] = float(u[0, :, -1].mean().item())
+                    else:
+                        head_out = query_state(q, st, return_uncertainty=False)
+                else:
+                    head_out = (q.to(st.W.dtype) @ st.W).to(mem_dtype)
+                    if return_uncertainty:
+                        u = -head_out.float().norm(dim=-1)
+                        uncertainties[layer_idx] = float(u[0, :, -1].mean().item())
+
+                merged = head_out.transpose(1, 2).contiguous().view(B, T, ml.n_heads * ml.d_v)
+                mem_out = ml.W_o(merged).to(h.dtype)
+                h_new = h + torch.tanh(gate).to(h.dtype) * mem_out
+                return (h_new, *output[1:]) if is_tuple else h_new
+
+            return hook
+
+        try:
+            for idx in self.tap_layers:
+                handles.append(layers[idx].register_forward_hook(make_read_hook(idx)))
+            out = self.lm(
+                input_ids=input_ids, attention_mask=attention_mask, labels=labels, use_cache=False
+            )
+        finally:
+            for h in handles:
+                h.remove()
+
+        if return_uncertainty:
+            return out, uncertainties
+        return out
+
+
+def build_routed_matched_wrappers(lm, device: str):
+    im = RoutedQwenMemoryWrapper(lm, arch="infomem", tap_layers=(18, 24), window=10).to(device)
+    dn = RoutedQwenMemoryWrapper(lm, arch="deltanet", tap_layers=(18, 24), window=10).to(device)
+    im.mem_layers.float(); im.routers.float(); im.gates.float()
+    dn.mem_layers.float(); dn.routers.float(); dn.gates.float()
+
+    assert im.state_num_floats() == dn.state_num_floats() == 131072
+    im_p = sum(p.numel() for p in set(im.mem_layers.parameters()) | set(im.routers.parameters()) | set(im.gates.parameters()))
+    dn_p = sum(p.numel() for p in set(dn.mem_layers.parameters()) | set(dn.routers.parameters()) | set(dn.gates.parameters()))
+    print(
+        f"Matched State Verified: {im.state_num_floats():,} floats/example across L18 & L24 | "
+        f"Routed + Tied-QK Params: InfoMem={im_p/1e6:.2f}M (8H) vs DeltaNet={dn_p/1e6:.2f}M (16H)",
+        flush=True,
+    )
+    return im, dn
+
+
+def compute_k_spread_windowed(wrapper: RoutedQwenMemoryWrapper, device: str, min_gap: int = 10) -> torch.Tensor:
+    """Push keys from different facts (>= `min_gap` tokens apart) apart without fighting local routing."""
+    k_spread = torch.tensor(0.0, device=device)
+    for ml in wrapper.mem_layers.values():
+        k_doc = ml.last_k[0]  # (H, T_k, d_k)
+        T_k = k_doc.shape[1]
+        if T_k <= min_gap:
+            continue
+        sim = torch.einsum("htd,hsd->hts", k_doc, k_doc)
+        idx_t = torch.arange(T_k, device=device)
+        mask = (idx_t[:, None] - idx_t[None, :]).abs() >= min_gap
+        k_spread = k_spread + sim[:, mask].pow(2).mean() / len(wrapper.mem_layers)
+    return k_spread
+
+
 def sample_open_facts(
     n_facts: int,
     entity_pool: list[str],
@@ -121,48 +380,15 @@ def compute_auroc(pos_scores: list[float], neg_scores: list[float]) -> float:
 
 
 @torch.no_grad()
-def forward_and_get_uncertainty(
-    wrapper, q_ids: torch.Tensor, bank
-) -> tuple[int, dict[int, float]]:
-    """Run Qwen with memory hooks AND capture last-token epistemic uncertainty per tapped layer."""
-    layers = _get_decoder_layers(wrapper.lm)
-    uncertainties: dict[int, float] = {}
-    handles = []
-
-    def make_hook(layer_idx: int):
-        key = str(layer_idx)
-        mem_layer = wrapper.mem_layers[key]
-        gate = wrapper.gates[key]
-
-        def hook(_module, _inputs, output):
-            is_tuple = isinstance(output, tuple)
-            h = output[0] if is_tuple else output
-            mem_dtype = mem_layer.W_q.weight.dtype
-            h_in = layers[layer_idx + 1].input_layernorm(h)
-            mem_out, u = mem_layer.read(
-                h_in.to(mem_dtype), bank[layer_idx], return_uncertainty=True
-            )
-            # u has shape (B, H, T): take final query position averaged over heads
-            uncertainties[layer_idx] = float(u[0, :, -1].mean().item())
-            h_new = h + torch.tanh(gate).to(h.dtype) * mem_out.to(h.dtype)
-            return (h_new, *output[1:]) if is_tuple else h_new
-
-        return hook
-
-    try:
-        for idx in wrapper.tap_layers:
-            handles.append(layers[idx].register_forward_hook(make_hook(idx)))
-        out = wrapper.lm(input_ids=q_ids, use_cache=False)
-        pred_id = int(out.logits[0, -1, :].argmax().item())
-    finally:
-        for h in handles:
-            h.remove()
-
-    return pred_id, uncertainties
+def predict_word(wrapper, tokenizer, question: str, bank, device: str) -> tuple[str, int]:
+    q_ids = tokenizer.encode(question, return_tensors="pt").to(device)
+    out = wrapper.forward_with_memory(q_ids, bank=bank)
+    pred_id = int(out.logits[0, -1, :].argmax().item())
+    return tokenizer.decode([pred_id]).strip(), pred_id
 
 
 def train_stage_b1(
-    wrapper,
+    wrapper: RoutedQwenMemoryWrapper,
     ops: BankOps,
     tokenizer,
     vocab: list[tuple[str, int]],
@@ -192,18 +418,16 @@ def train_stage_b1(
         optimizer.zero_grad()
         for _ in range(grad_accum):
             facts = sample_open_facts(
-                n_facts, TRAIN_ENTITIES, vocab, TRAIN_INGEST_TEMPLATES, rng,same_template=True,
+                n_facts, TRAIN_ENTITIES, vocab, TRAIN_INGEST_TEMPLATES, rng, same_template=True
             )
             ep_qa_tmpl = rng.choice(TRAIN_QA_TEMPLATES)
+
             if chunked_prob > 0 and rng.random() < chunked_prob:
-                # Half empty-base parallel chunks, half 1-fact shared-prefix parallel chunks
                 use_prefix = (n_facts >= 3) and (rng.random() < 0.5)
                 k_chunks = {k: [] for k in wrapper.mem_layers}
                 if use_prefix:
                     p_doc = build_doc_b1([facts[0]], filler_per_fact=filler_per_fact, rng=rng)
-                    base_bank = wrapper.ingest(
-                        tokenizer.encode(p_doc, return_tensors="pt").to(device)
-                    )
+                    base_bank = wrapper.ingest(tokenizer.encode(p_doc, return_tensors="pt").to(device))
                     if spread_weight > 0:
                         for k, ml in wrapper.mem_layers.items():
                             k_chunks[k].append(ml.last_k[0])
@@ -228,7 +452,7 @@ def train_stage_b1(
             else:
                 doc = build_doc_b1(facts, filler_per_fact=filler_per_fact, rng=rng)
                 bank = wrapper.ingest(tokenizer.encode(doc, return_tensors="pt").to(device))
-                k_spread = compute_k_spread(wrapper, device) if spread_weight > 0 else 0.0
+                k_spread = compute_k_spread_windowed(wrapper, device, min_gap=wrapper.window) if spread_weight > 0 else 0.0
 
             ep_loss = 0.0
             q_list = {k: [] for k in wrapper.mem_layers}
@@ -280,7 +504,7 @@ def train_stage_b1(
 
 
 def train_or_load_b1(
-    wrapper,
+    wrapper: RoutedQwenMemoryWrapper,
     ops: BankOps,
     tokenizer,
     vocab: list[tuple[str, int]],
@@ -293,6 +517,7 @@ def train_or_load_b1(
     if ckpt_path:
         ckpt = torch.load(ckpt_path, map_location=device)
         wrapper.mem_layers.load_state_dict(ckpt["mem_layers"])
+        wrapper.routers.load_state_dict(ckpt["routers"])
         wrapper.gates.load_state_dict(ckpt["gates"])
         loaded = True
         print(f"[{ops.name}] Loaded B1 checkpoint from {ckpt_path}", flush=True)
@@ -301,8 +526,17 @@ def train_or_load_b1(
 
     rng = random.Random(42)
 
+    # Deduplicated parameter groups (W_q is tied to W_k!)
+    qk_params, other_params = [], []
+    for k_str, ml in wrapper.mem_layers.items():
+        qk_params += list(ml.W_k.parameters()) + list(wrapper.routers[k_str].parameters())
+        other_params += (
+            list(ml.W_v.parameters()) + list(ml.W_o.parameters()) + list(ml.W_beta.parameters())
+        )
+    other_params += list(wrapper.gates.parameters())
+    all_params = qk_params + other_params
+
     if not loaded:
-        all_params = list(wrapper.mem_layers.parameters()) + list(wrapper.gates.parameters())
         opt1 = torch.optim.AdamW(all_params, lr=2e-3, weight_decay=0.0)
         train_stage_b1(
             wrapper, ops, tokenizer, vocab, opt1, all_params,
@@ -311,21 +545,11 @@ def train_or_load_b1(
             stage_name="B1-Stage1", target_acc=60.0,
         )
         with torch.no_grad():
-            for ml in wrapper.mem_layers.values():
-                ml.W_q.reset_parameters()
+            for k_str, ml in wrapper.mem_layers.items():
                 ml.W_k.reset_parameters()
-                ml.W_q.weight.copy_(ml.W_k.weight)
-                if ml.W_q.bias is not None:
-                    ml.W_q.bias.zero_()
+                if ml.W_k.bias is not None:
                     ml.W_k.bias.zero_()
-
-    qk_params, other_params = [], []
-    for ml in wrapper.mem_layers.values():
-        qk_params += list(ml.W_q.parameters()) + list(ml.W_k.parameters())
-        other_params += (
-            list(ml.W_v.parameters()) + list(ml.W_o.parameters()) + list(ml.W_beta.parameters())
-        )
-    other_params += list(wrapper.gates.parameters())
+                wrapper.routers[k_str].reset_parameters()
 
     opt2 = torch.optim.AdamW([
         {"params": qk_params, "lr": 3e-3, "weight_decay": 0.0},
@@ -334,21 +558,25 @@ def train_or_load_b1(
 
     if not loaded:
         train_stage_b1(
-            wrapper, ops, tokenizer, vocab, opt2, qk_params + other_params,
+            wrapper, ops, tokenizer, vocab, opt2, all_params,
             n_facts=2, n_steps=args.steps_s2, grad_accum=args.grad_accum,
             filler_per_fact=0, spread_weight=2.0, rng=rng, device=device,
             stage_name="B1-Stage2", target_acc=80.0,
         )
 
     train_stage_b1(
-        wrapper, ops, tokenizer, vocab, opt2, qk_params + other_params,
+        wrapper, ops, tokenizer, vocab, opt2, all_params,
         n_facts=4, n_steps=args.steps_s3, grad_accum=args.grad_accum,
         filler_per_fact=args.filler_per_fact, spread_weight=0.5, rng=rng, device=device,
         stage_name="B1-Stage3", target_acc=92.0, chunked_prob=0.5,
     )
 
     torch.save(
-        {"mem_layers": wrapper.mem_layers.state_dict(), "gates": wrapper.gates.state_dict()},
+        {
+            "mem_layers": wrapper.mem_layers.state_dict(),
+            "routers": wrapper.routers.state_dict(),
+            "gates": wrapper.gates.state_dict(),
+        },
         save_path,
     )
     print(f"[{ops.name}] Saved B1 checkpoint to {save_path}", flush=True)
@@ -405,7 +633,7 @@ def eval_b1_2_shared_prefix_merge(
     for n_br in branch_counts:
         rng = random.Random(300 + n_br)
         ta_hits, avg_hits, total = 0, 0, 0
-        ta_ms, avg_ms = 0.0, 0.0
+        ta_ms = 0.0
         n_total = n_prefix + n_br
 
         for _ in range(n_trials):
@@ -430,12 +658,7 @@ def eval_b1_2_shared_prefix_merge(
             t0 = time.perf_counter()
             merged_main = ops.merge_train(base_bank, branches)
             ta_ms += (time.perf_counter() - t0) * 1000.0
-
-            merged_avg = None
-            if is_dn:
-                t1 = time.perf_counter()
-                merged_avg = merge_delta_banks_avg(branches)
-                avg_ms += (time.perf_counter() - t1) * 1000.0
+            merged_avg = merge_delta_banks_avg(branches) if is_dn else None
 
             for f in facts:
                 q = format_question(f["entity"], UNSEEN_QA_TEMPLATES, rng)
@@ -546,7 +769,7 @@ def eval_b1_3_high_overlap_revert(
 
 @torch.no_grad()
 def eval_b1_4_epistemic_auroc(
-    wrapper, ops: BankOps, tokenizer, vocab, device: str, n_trials: int = 10
+    wrapper: RoutedQwenMemoryWrapper, ops: BankOps, tokenizer, vocab, device: str, n_trials: int = 10
 ) -> dict:
     """Test B1.4: Real-LLM Ignorance vs. Contradiction AUROC on UNSEEN entities."""
     wrapper.eval()
@@ -570,19 +793,22 @@ def eval_b1_4_epistemic_auroc(
 
         for ent in contra_ents:
             q = format_question(ent, UNSEEN_QA_TEMPLATES, rng)
-            _, u = forward_and_get_uncertainty(wrapper, tokenizer.encode(q, return_tensors="pt").to(device), bank)
+            _, u = wrapper.forward_with_memory(
+                tokenizer.encode(q, return_tensors="pt").to(device), bank=bank, return_uncertainty=True
+            )
             contra_scores_mean.append(sum(u.values()) / len(u))
             contra_scores_l24.append(u[max(u.keys())])
 
         for ent in ignorant_ents:
             q = format_question(ent, UNSEEN_QA_TEMPLATES, rng)
-            _, u = forward_and_get_uncertainty(wrapper, tokenizer.encode(q, return_tensors="pt").to(device), bank)
+            _, u = wrapper.forward_with_memory(
+                tokenizer.encode(q, return_tensors="pt").to(device), bank=bank, return_uncertainty=True
+            )
             unseen_scores_mean.append(sum(u.values()) / len(u))
             unseen_scores_l24.append(u[max(u.keys())])
 
     auroc_mean_dir = compute_auroc(unseen_scores_mean, contra_scores_mean)
     auroc_l24_dir = compute_auroc(unseen_scores_l24, contra_scores_l24)
-    # Give DeltaNet generous undirected max(a, 1-a); keep InfoMem strictly directional
     auroc_mean = auroc_mean_dir if ops.name == "InfoMem" else max(auroc_mean_dir, 1.0 - auroc_mean_dir)
     auroc_l24 = auroc_l24_dir if ops.name == "InfoMem" else max(auroc_l24_dir, 1.0 - auroc_l24_dir)
 
@@ -618,12 +844,12 @@ def main():
     lm, tokenizer = load_shared_qwen(args.model, device)
     vocab = get_single_token_values(tokenizer)
     print(
-        f"Stage B1: {len(TRAIN_ENTITIES)} train entities | {len(UNSEEN_ENTITIES)} UNSEEN test entities | "
-        f"{len(vocab)} codewords (chance={100/len(vocab):.1f}%)",
+        f"Stage B1 (CausalKeyRouter + Tied-QK): {len(TRAIN_ENTITIES)} train entities | "
+        f"{len(UNSEEN_ENTITIES)} UNSEEN test entities | {len(vocab)} codewords (chance={100/len(vocab):.1f}%)",
         flush=True,
     )
 
-    im_wrapper, dn_wrapper = build_matched_wrappers(lm, device)
+    im_wrapper, dn_wrapper = build_routed_matched_wrappers(lm, device)
     run_im = args.only in ("both", "infomem")
     run_dn = args.only in ("both", "deltanet")
 
