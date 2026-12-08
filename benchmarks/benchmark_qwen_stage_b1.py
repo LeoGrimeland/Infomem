@@ -54,15 +54,15 @@ UNSEEN_ENTITIES = [
 
 TRAIN_INGEST_TEMPLATES = [
     "[CONFIG] Service {ent} is assigned codeword {word}.",
-    "Registry note: the active codeword for {ent} is {word}.",
-    "Ops log confirms that {ent} uses the codeword {word}.",
-    "Update for {ent}: current codeword set to {word}.",
-    "According to the manifest, {ent} maps to codeword {word}.",
+    "Registry note: {ent} currently uses codeword {word}.",
+    "Ops log confirms {ent} is linked to codeword {word}.",
+    "Manifest entry: {ent} maps directly to codeword {word}.",
+    "Audit summary: {ent} has active codeword {word}.",
 ]
 
 UNSEEN_INGEST_TEMPLATES = [
     "System record: {ent} has been configured with codeword {word}.",
-    "Audit entry shows {ent} now carries codeword {word}.",
+    "Incident report shows {ent} now carries codeword {word}.",
 ]
 
 TRAIN_QA_TEMPLATES = [
@@ -84,12 +84,14 @@ def sample_open_facts(
     vocab: list[tuple[str, int]],
     ingest_templates: list[str],
     rng: random.Random,
+    same_template: bool = False,
 ) -> list[dict]:
     ents = rng.sample(entity_pool, k=n_facts)
     vals = rng.sample(vocab, k=n_facts)
+    shared_tmpl = rng.choice(ingest_templates) if same_template else None
     facts = []
     for ent, (word, tok_id) in zip(ents, vals):
-        tmpl = rng.choice(ingest_templates)
+        tmpl = shared_tmpl if shared_tmpl is not None else rng.choice(ingest_templates)
         facts.append({
             "entity": ent,
             "word": word,
@@ -190,9 +192,9 @@ def train_stage_b1(
         optimizer.zero_grad()
         for _ in range(grad_accum):
             facts = sample_open_facts(
-                n_facts, TRAIN_ENTITIES, vocab, TRAIN_INGEST_TEMPLATES, rng
+                n_facts, TRAIN_ENTITIES, vocab, TRAIN_INGEST_TEMPLATES, rng,same_template=True,
             )
-
+            ep_qa_tmpl = rng.choice(TRAIN_QA_TEMPLATES)
             if chunked_prob > 0 and rng.random() < chunked_prob:
                 # Half empty-base parallel chunks, half 1-fact shared-prefix parallel chunks
                 use_prefix = (n_facts >= 3) and (rng.random() < 0.5)
@@ -231,7 +233,7 @@ def train_stage_b1(
             ep_loss = 0.0
             q_list = {k: [] for k in wrapper.mem_layers}
             for f in facts:
-                q = format_question(f["entity"], TRAIN_QA_TEMPLATES, rng)
+                q = ep_qa_tmpl.format(ent=f["entity"])
                 q_ids = tokenizer.encode(q, return_tensors="pt").to(device)
                 logits = wrapper.forward_with_memory(q_ids, bank=bank).logits[0, -1, :].float()
                 target = torch.tensor([f["tok_id"]], device=device)
